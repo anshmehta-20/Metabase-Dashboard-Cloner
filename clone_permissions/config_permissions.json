@@ -1,0 +1,22 @@
+{
+    "source": {
+        "metabase_url": "",
+        "api_key": "",
+        "username": "",
+        "password": "",
+        "ssl_verify": true
+    },
+    "target": {
+        "metabase_url": "",
+        "api_key": "",
+        "username": "",
+        "password": "",
+        "ssl_verify": true
+    },
+    "dry_run": false,
+    "create_missing_users": true,
+    "include_admin_group": false,
+    "sync_database_permissions": false,
+    "sync_collection_permissions": false,
+    "skip_groups": []
+}

@@ -21,6 +21,18 @@ import io
 import os
 import warnings
 
+
+def normalize_name_suffix(value):
+    """Treat null/empty/whitespace-only suffix config as no suffix."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        return str(value)
+    if value.strip() == "":
+        return ""
+    return value
+
+
 try:
     import certifi
     _CERTIFI_PATH = certifi.where()
@@ -61,7 +73,7 @@ TGT_USERNAME = CFG["target"].get("username", "")
 TGT_PASSWORD = CFG["target"].get("password", "")
 TGT_SSL_VERIFY = CFG["target"].get("ssl_verify", True)
 
-NAME_SUFFIX = CFG.get("name_suffix", " (cloned)")
+NAME_SUFFIX = normalize_name_suffix(CFG.get("name_suffix", " (cloned)"))
 
 # ============================================================================
 # Script code
@@ -139,24 +151,88 @@ class MetabaseSession:
 # Visualization helpers (from clone_view_final)
 # ============================================================================
 
-def fix_card_references(viz_json, old_card_id, new_card_id):
+CARD_CLICK_LINK_TYPES = {
+    "card",
+    "model",
+    "question",
+    "saved-question",
+    "saved_question",
+}
+DASHBOARD_CLICK_LINK_TYPES = {"dashboard"}
+
+
+def _clone_json(obj):
+    return json.loads(json.dumps(obj))
+
+
+def _normalized_link_type(value):
+    if not isinstance(value, str):
+        return ""
+    return value.strip().lower()
+
+
+def _combined_card_map(card_id_map, cloned_models=None):
+    combined = {}
+    if cloned_models:
+        combined.update(cloned_models)
+    if card_id_map:
+        combined.update(card_id_map)
+    return combined
+
+
+def _as_int(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.isdigit():
+        return int(value)
+    return None
+
+
+def _map_card_ref_string(value, card_map):
+    if not isinstance(value, str) or not value.startswith("card:"):
+        return value
+
+    old_id = value[5:]
+    if not old_id.isdigit():
+        return value
+
+    new_id = card_map.get(int(old_id))
+    if not new_id:
+        return value
+    return f"card:{new_id}"
+
+
+def fix_card_references(viz_json, card_id_map, cloned_models=None):
     """
-    Replace card ID references inside visualization_settings.
-    Metabase stores 'sourceId': 'card:752' — replace with 'card:NEW_ID'.
+    Replace saved-question references inside visualization_settings.
+
+    Metabase stores refs like 'sourceId': 'card:752'. Click behavior can also
+    keep card IDs as card_id/cardId fields. Remap all known cloned card/model
+    references, not just the current dashcard's own ID.
     """
     if not viz_json:
         return {}
 
-    viz_str = json.dumps(viz_json)
-    old_ref = f'"card:{old_card_id}"'
-    new_ref = f'"card:{new_card_id}"'
-    viz_str = viz_str.replace(old_ref, new_ref)
+    card_map = _combined_card_map(card_id_map, cloned_models)
 
-    try:
-        return json.loads(viz_str)
-    except json.JSONDecodeError:
-        print(f"    [WARN] JSON parse error after card ref replacement")
-        return viz_json
+    def remap(obj):
+        if isinstance(obj, str):
+            return _map_card_ref_string(obj, card_map)
+        if isinstance(obj, list):
+            return [remap(x) for x in obj]
+        if isinstance(obj, dict):
+            new_obj = {}
+            for k, v in obj.items():
+                if k in ("card_id", "cardId", "card-id") and isinstance(v, int):
+                    new_obj[k] = card_map.get(v, v)
+                else:
+                    new_obj[k] = remap(v)
+            return new_obj
+        return obj
+
+    return remap(viz_json)
 
 
 def map_viz_names(viz, old_meta, new_meta):
@@ -179,7 +255,25 @@ def map_viz_names(viz, old_meta, new_meta):
             return name_map.get(val, val)
         return val
 
-    new_viz = json.loads(json.dumps(viz))
+    def repl_deep(val):
+        if isinstance(val, str):
+            return repl(val)
+        if isinstance(val, list):
+            return [repl_deep(x) for x in val]
+        if isinstance(val, dict):
+            return {k: repl_deep(v) for k, v in val.items()}
+        return val
+
+    def repl_column_settings_key(key):
+        if not isinstance(key, str):
+            return key
+        try:
+            parsed = json.loads(key)
+        except (TypeError, json.JSONDecodeError):
+            return repl(key)
+        return json.dumps(repl_deep(parsed), separators=(",", ":"))
+
+    new_viz = _clone_json(viz)
 
     for k in ["graph.dimensions", "graph.metrics", "graph.tooltip_columns"]:
         if k in new_viz and isinstance(new_viz[k], list):
@@ -189,8 +283,11 @@ def map_viz_names(viz, old_meta, new_meta):
         if k in new_viz:
             new_viz[k] = repl(new_viz[k])
 
-    if "column_settings" in new_viz:
-        new_viz["column_settings"] = {repl(k): v for k, v in new_viz["column_settings"].items()}
+    if isinstance(new_viz.get("column_settings"), dict):
+        new_viz["column_settings"] = {
+            repl_column_settings_key(k): v
+            for k, v in new_viz["column_settings"].items()
+        }
 
     return new_viz
 
@@ -199,7 +296,7 @@ def sanitize_viz(viz, valid_names):
     """Remove references to columns that don't exist in the new metadata."""
     if not viz:
         return {}
-    new_viz = json.loads(json.dumps(viz))
+    new_viz = _clone_json(viz)
 
     def is_valid(val):
         if isinstance(val, str):
@@ -219,8 +316,22 @@ def sanitize_viz(viz, valid_names):
         if k in new_viz and not is_valid(new_viz[k]):
             del new_viz[k]
 
-    if "column_settings" in new_viz:
-        new_viz["column_settings"] = {k: v for k, v in new_viz["column_settings"].items() if is_valid(k)}
+    if isinstance(new_viz.get("column_settings"), dict):
+        # Metabase may key column settings by JSON refs such as
+        # ["ref",["field",123,null]]. Preserve those because click_behavior is
+        # often nested below them.
+        def keep_column_setting(key):
+            if not isinstance(key, str):
+                return True
+            stripped = key.strip()
+            if stripped.startswith("[") or stripped.startswith("{"):
+                return True
+            return is_valid(key)
+
+        new_viz["column_settings"] = {
+            k: v for k, v in new_viz["column_settings"].items()
+            if keep_column_setting(k)
+        }
 
     return new_viz
 
@@ -276,6 +387,161 @@ def remap_with_models(obj, table_map, field_map, target_db, card_id_map, cloned_
     return obj
 
 
+def remap_column_setting_keys(viz, table_map, field_map, target_db,
+                              card_id_map, cloned_models):
+    """Remap field/card refs stored inside JSON-encoded column_settings keys."""
+    if not viz or not isinstance(viz.get("column_settings"), dict):
+        return viz
+
+    new_viz = _clone_json(viz)
+    remapped_settings = {}
+
+    for key, value in new_viz.get("column_settings", {}).items():
+        new_key = key
+        if isinstance(key, str):
+            try:
+                parsed_key = json.loads(key)
+            except (TypeError, json.JSONDecodeError):
+                parsed_key = None
+
+            if parsed_key is not None:
+                parsed_key = remap_with_models(
+                    parsed_key, table_map, field_map, target_db,
+                    card_id_map, cloned_models)
+                parsed_key = fix_card_references(
+                    parsed_key, card_id_map, cloned_models)
+                new_key = json.dumps(parsed_key, separators=(",", ":"))
+
+        remapped_settings[new_key] = value
+
+    new_viz["column_settings"] = remapped_settings
+    return new_viz
+
+
+def find_click_behavior_card_targets(viz):
+    """Return source card/question IDs referenced by Metabase click behaviors."""
+    targets = set()
+
+    def walk(obj):
+        if isinstance(obj, list):
+            for item in obj:
+                walk(item)
+            return
+
+        if not isinstance(obj, dict):
+            return
+
+        link_type = _normalized_link_type(obj.get("linkType") or obj.get("link_type"))
+        target_id = _as_int(obj.get("targetId", obj.get("target_id")))
+        if link_type in CARD_CLICK_LINK_TYPES and target_id is not None:
+            targets.add(target_id)
+
+        for value in obj.values():
+            walk(value)
+
+    walk(viz)
+    return targets
+
+
+def find_click_behavior_dashboard_targets(viz):
+    """Return dashboard IDs referenced by Metabase click behaviors."""
+    targets = set()
+
+    def walk(obj):
+        if isinstance(obj, list):
+            for item in obj:
+                walk(item)
+            return
+
+        if not isinstance(obj, dict):
+            return
+
+        link_type = _normalized_link_type(obj.get("linkType") or obj.get("link_type"))
+        target_id = _as_int(obj.get("targetId", obj.get("target_id")))
+        if link_type in DASHBOARD_CLICK_LINK_TYPES and target_id is not None:
+            targets.add(target_id)
+
+        for value in obj.values():
+            walk(value)
+
+    walk(viz)
+    return targets
+
+
+def remap_click_behavior_references(viz, card_id_map, dashboard_id_map,
+                                    cloned_models=None, tab_id_map=None):
+    """Remap click behavior destinations after cards and dashboard are cloned."""
+    if not viz:
+        return {}
+
+    card_map = _combined_card_map(card_id_map, cloned_models)
+    tab_id_map = tab_id_map or {}
+
+    def remap_target_id(obj, key, mapping):
+        value = _as_int(obj.get(key))
+        if value is not None:
+            obj[key] = mapping.get(value, obj.get(key))
+
+    def walk(obj):
+        if isinstance(obj, list):
+            return [walk(item) for item in obj]
+
+        if not isinstance(obj, dict):
+            return obj
+
+        new_obj = {k: walk(v) for k, v in obj.items()}
+        link_type = _normalized_link_type(
+            new_obj.get("linkType") or new_obj.get("link_type"))
+
+        if link_type in CARD_CLICK_LINK_TYPES:
+            remap_target_id(new_obj, "targetId", card_map)
+            remap_target_id(new_obj, "target_id", card_map)
+        elif link_type in DASHBOARD_CLICK_LINK_TYPES:
+            remap_target_id(new_obj, "targetId", dashboard_id_map)
+            remap_target_id(new_obj, "target_id", dashboard_id_map)
+            for key in ("tabId", "tab_id", "targetTabId", "target_tab_id"):
+                remap_target_id(new_obj, key, tab_id_map)
+
+        return new_obj
+
+    return walk(viz)
+
+
+def remap_visualization_settings(viz, table_map, field_map, target_db,
+                                 card_id_map, cloned_models, old_meta=None,
+                                 new_meta=None, dashboard_id_map=None,
+                                 tab_id_map=None):
+    """Apply all known visualization remaps, including click behavior."""
+    if not viz:
+        return {}
+
+    old_meta = old_meta or []
+    new_meta = new_meta or []
+    dashboard_id_map = dashboard_id_map or {}
+
+    new_viz = fix_card_references(viz, card_id_map, cloned_models)
+    new_viz = map_viz_names(new_viz, old_meta, new_meta)
+    new_viz = remap_column_setting_keys(new_viz, table_map, field_map, target_db,
+                                        card_id_map, cloned_models)
+    new_viz = remap_with_models(new_viz, table_map, field_map, target_db,
+                                card_id_map, cloned_models)
+    new_viz = remap_click_behavior_references(
+        new_viz, card_id_map, dashboard_id_map, cloned_models, tab_id_map)
+
+    valid_names = {col.get("name") for col in new_meta if col.get("name")}
+    if valid_names:
+        new_viz = sanitize_viz(new_viz, valid_names)
+
+    return new_viz
+
+
+def has_clone_suffix(card_name, name_suffix):
+    """Only treat a card as already cloned when a real suffix is configured."""
+    if not name_suffix:
+        return False
+    return name_suffix in (card_name or "")
+
+
 def find_source_cards(dataset_query):
     """Find all source-card (model) references in a dataset_query."""
     cards = set()
@@ -325,6 +591,7 @@ def clone_model_card(src: MetabaseSession, tgt: MetabaseSession,
                      model_id: int, target_db: int, table_map: dict, field_map: dict,
                      target_collection_id, name_suffix: str, cloned_models: dict):
     """Clone a model card from source to target, recursively cloning nested models."""
+    name_suffix = normalize_name_suffix(name_suffix)
     if model_id in cloned_models:
         return cloned_models[model_id]
 
@@ -359,11 +626,56 @@ def clone_model_card(src: MetabaseSession, tgt: MetabaseSession,
     return r["id"]
 
 
+def create_click_behavior_collection(tgt: MetabaseSession, dashboard_name: str,
+                                     parent_collection_id):
+    """Create a separate collection for drill-down/click target questions."""
+    collection_name = "Click behavior queries"
+    if parent_collection_id is None:
+        collection_name = f"{dashboard_name} - click behavior queries"
+    data = {"name": collection_name}
+    if parent_collection_id is not None:
+        data["parent_id"] = parent_collection_id
+
+    try:
+        coll = tgt.post("/collection", data)
+    except Exception as e:
+        print("  [WARN] Could not create click behavior query collection: "
+              f"{e}. Using dashboard collection instead.")
+        return parent_collection_id
+
+    coll_id = coll.get("id")
+    print(f"  Click behavior query collection: [{coll_id}] {collection_name}")
+    return coll_id
+
+
+def create_dashboard_query_collection(tgt: MetabaseSession, dashboard_name: str,
+                                      parent_collection_id):
+    """Create a separate collection for saved questions used by dashboard cards."""
+    collection_name = "Dashboard queries"
+    if parent_collection_id is None:
+        collection_name = f"{dashboard_name} - dashboard queries"
+    data = {"name": collection_name}
+    if parent_collection_id is not None:
+        data["parent_id"] = parent_collection_id
+
+    try:
+        coll = tgt.post("/collection", data)
+    except Exception as e:
+        print("  [WARN] Could not create dashboard query collection: "
+              f"{e}. Using dashboard collection instead.")
+        return parent_collection_id
+
+    coll_id = coll.get("id")
+    print(f"  Dashboard query collection: [{coll_id}] {collection_name}")
+    return coll_id
+
+
 def clone_dashboard(src: MetabaseSession, tgt: MetabaseSession,
                     dash_id: int, src_db_id: int, tgt_db_id: int,
                     table_map: dict, field_map: dict,
                     new_dash_name: str, target_collection_id, name_suffix: str):
     """Clone a dashboard from source to target Metabase."""
+    name_suffix = normalize_name_suffix(name_suffix)
 
     dash = src.get(f"/dashboard/{dash_id}")
     print(f"  Source: [{dash_id}] {dash['name']}")
@@ -372,7 +684,7 @@ def clone_dashboard(src: MetabaseSession, tgt: MetabaseSession,
     # Filter out already-cloned cards
     original_dashcards = [
         dc for dc in dash.get('dashcards', [])
-        if name_suffix not in dc.get('card', {}).get('name', '')
+        if not has_clone_suffix(dc.get('card', {}).get('name', ''), name_suffix)
     ]
     original_tabs = dash.get('tabs', [])
 
@@ -401,33 +713,102 @@ def clone_dashboard(src: MetabaseSession, tgt: MetabaseSession,
 
     new_dash = tgt.post("/dashboard", new_dash_data)
     new_dash_id = new_dash["id"]
+    dashboard_collection_id = new_dash.get("collection_id", target_collection_id)
     print(f"  Created dashboard: [{new_dash_id}] {new_dash_name}")
 
-    # Collect and clone models
-    all_models = set()
+    # Fetch visible dashcard cards and any saved questions used as click targets.
+    dashcard_card_ids = []
+    seen_dashcard_card_ids = set()
+    card_sources = {}
+    click_target_card_ids = set()
+    click_target_dashboard_ids = set()
+
     for dc in original_dashcards:
         cid = dc.get("card_id")
-        if cid:
-            card = dc.get("card") or src.get(f"/card/{cid}")
-            all_models.update(find_source_cards(card.get("dataset_query", {})))
+        if not cid:
+            continue
+
+        if cid not in seen_dashcard_card_ids:
+            dashcard_card_ids.append(cid)
+            seen_dashcard_card_ids.add(cid)
+
+        card = dc.get("card") or src.get(f"/card/{cid}")
+        card_sources[cid] = card
+
+        dc_viz = dc.get("visualization_settings", {})
+        card_viz = card.get("visualization_settings", {})
+        click_target_card_ids.update(find_click_behavior_card_targets(dc_viz))
+        click_target_card_ids.update(find_click_behavior_card_targets(card_viz))
+        click_target_dashboard_ids.update(find_click_behavior_dashboard_targets(dc_viz))
+        click_target_dashboard_ids.update(find_click_behavior_dashboard_targets(card_viz))
 
     cloned_models = {}
     card_id_map = {}
     card_meta_map = {}  # old_card_id -> (old_meta, new_meta)
 
+    pending_click_targets = sorted(click_target_card_ids - set(card_sources))
+    missing_click_targets = set()
+    while pending_click_targets:
+        target_card_id = pending_click_targets.pop(0)
+        if target_card_id in card_sources:
+            continue
+        try:
+            linked_card = src.get(f"/card/{target_card_id}")
+        except Exception as e:
+            missing_click_targets.add(target_card_id)
+            print(f"  [WARN] Could not fetch click target card {target_card_id}: {e}")
+            continue
+
+        card_sources[target_card_id] = linked_card
+        linked_viz = linked_card.get("visualization_settings", {})
+        nested_targets = find_click_behavior_card_targets(linked_viz)
+        click_target_card_ids.update(nested_targets)
+        click_target_dashboard_ids.update(find_click_behavior_dashboard_targets(linked_viz))
+        for nested_target in sorted(nested_targets):
+            if nested_target not in card_sources and nested_target not in pending_click_targets:
+                pending_click_targets.append(nested_target)
+
+    linked_only_card_ids = sorted(set(card_sources) - set(dashcard_card_ids))
+    dashboard_query_collection_id = dashboard_collection_id
+    if dashcard_card_ids:
+        dashboard_query_collection_id = create_dashboard_query_collection(
+            tgt, new_dash_name, dashboard_collection_id)
+
+    if linked_only_card_ids:
+        print(f"  Click behavior linked questions: {linked_only_card_ids}")
+    click_behavior_collection_id = None
+    if linked_only_card_ids:
+        click_behavior_collection_id = create_click_behavior_collection(
+            tgt, new_dash_name, dashboard_collection_id)
+
+    external_dashboard_targets = sorted(click_target_dashboard_ids - {dash_id})
+    if external_dashboard_targets:
+        print("  [WARN] Click behavior links to other dashboard IDs "
+              f"not cloned here: {external_dashboard_targets}")
+
+    if missing_click_targets:
+        print("  [WARN] These click target cards could not be cloned, so their "
+              f"targetId values will remain unchanged: {sorted(missing_click_targets)}")
+
+    # Collect and clone models used by visible and linked cards.
+    all_models = set()
+    for card in card_sources.values():
+        all_models.update(find_source_cards(card.get("dataset_query", {})))
+
     if all_models:
-        print(f"  Models found: {all_models}")
+        print(f"  Models found: {sorted(all_models)}")
         for mid in sorted(all_models):
             clone_model_card(src, tgt, mid, tgt_db_id, table_map, field_map,
-                           target_collection_id, name_suffix, cloned_models)
+                           dashboard_query_collection_id, name_suffix, cloned_models)
 
     # Clone cards
     print(f"\n  Cloning cards...")
-    for dc in original_dashcards:
-        cid = dc.get("card_id")
-        if not cid:
-            continue
-        card = dc.get("card") or src.get(f"/card/{cid}")
+    clone_card_ids = dashcard_card_ids + [
+        cid for cid in sorted(card_sources) if cid not in seen_dashcard_card_ids
+    ]
+
+    for cid in clone_card_ids:
+        card = card_sources[cid]
 
         dq = remap_with_models(card["dataset_query"], table_map, field_map, tgt_db_id,
                                card_id_map, cloned_models)
@@ -447,15 +828,38 @@ def clone_dashboard(src: MetabaseSession, tgt: MetabaseSession,
             new_card["result_metadata"] = new_meta
             card_meta_map[cid] = (old_meta, new_meta)
 
-        if target_collection_id is not None:
-            new_card["collection_id"] = target_collection_id
+        card_collection_id = dashboard_query_collection_id
+        if cid not in seen_dashcard_card_ids and click_behavior_collection_id is not None:
+            card_collection_id = click_behavior_collection_id
+        if card_collection_id is not None:
+            new_card["collection_id"] = card_collection_id
 
         r = tgt.post("/card", new_card)
         card_id_map[cid] = r["id"]
-        print(f"    [{cid}] -> [{r['id']}]")
+        marker = " linked" if cid not in seen_dashcard_card_ids else ""
+        print(f"    [{cid}] -> [{r['id']}]{marker}")
 
     if not card_id_map:
         print("\n  [WARN] No cards were cloned!")
+
+    dashboard_id_map = {dash_id: new_dash_id}
+
+    # Card-level visualization settings can also contain column click behavior.
+    for cid in clone_card_ids:
+        card = card_sources[cid]
+        old_meta, new_meta = card_meta_map.get(cid, ([], []))
+        new_card_viz = remap_visualization_settings(
+            card.get("visualization_settings", {}),
+            table_map, field_map, tgt_db_id,
+            card_id_map, cloned_models,
+            old_meta, new_meta,
+            dashboard_id_map, tab_id_map)
+        if new_card_viz != card.get("visualization_settings", {}):
+            try:
+                tgt.put(f"/card/{card_id_map[cid]}",
+                        {"visualization_settings": new_card_viz})
+            except Exception as e:
+                print(f"    [WARN] Could not update card [{card_id_map[cid]}] viz settings: {e}")
 
     # Build dashcards with full visualization transfer
     new_dashcards = []
@@ -466,22 +870,13 @@ def clone_dashboard(src: MetabaseSession, tgt: MetabaseSession,
 
         new_card_id = card_id_map[cid]
         src_viz = dc.get("visualization_settings", {})
-
-        # 1. Fix card ID references in viz settings (e.g. "card:752" -> "card:1031")
-        new_viz = fix_card_references(src_viz, cid, new_card_id)
-
-        # 2. Remap column names in viz settings
         old_meta, new_meta = card_meta_map.get(cid, ([], []))
-        new_viz = map_viz_names(new_viz, old_meta, new_meta)
-
-        # 3. Remap field/table IDs inside viz settings
-        new_viz = remap_with_models(new_viz, table_map, field_map, tgt_db_id,
-                                    card_id_map, cloned_models)
-
-        # 4. Sanitize: remove references to columns that don't exist
-        valid_names = {col.get("name") for col in new_meta if col.get("name")}
-        if valid_names:
-            new_viz = sanitize_viz(new_viz, valid_names)
+        new_viz = remap_visualization_settings(
+            src_viz,
+            table_map, field_map, tgt_db_id,
+            card_id_map, cloned_models,
+            old_meta, new_meta,
+            dashboard_id_map, tab_id_map)
 
         new_dc = {
             "card_id": new_card_id,
