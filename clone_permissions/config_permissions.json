@@ -13,7 +13,7 @@
         "password": "",
         "ssl_verify": true
     },
-    "dry_run": false,
+    "dry_run": true,
     "create_missing_users": true,
     "include_admin_group": false,
     "sync_database_permissions": false,

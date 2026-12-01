@@ -7,11 +7,16 @@ Features:
   2. Clones the dashboard preserving tabs
   3. All cards and the dashboard land in the new collection
   4. After cloning, prompts to clone to another database
+  5. Can clone one dashboard, a comma-separated list, or "all" dashboards
+     that query SOURCE_DB_ID in one run
 
-Connection settings are hardcoded in the script.
+Connection settings are hardcoded in the script. Leave MB_PASSWORD empty to
+be asked for it (hidden) when the script starts.
 """
 
 import copy
+import getpass
+import re
 import requests
 import json
 import sys
@@ -29,17 +34,27 @@ if sys.platform == 'win32':
 # CONNECTION SETTINGS — edit these before running
 # ============================================================================
 
-METABASE_URL = "https://metabase.your-company.com/"   # Metabase base URL
-MB_USERNAME = "your@email.com"                  # Login email
-MB_PASSWORD = "your-password"                               # Password
+METABASE_URL = "http://10.20.10.128:3000/"   # Metabase base URL
+MB_USERNAME = ""         # Login email (asked at startup if empty)
+MB_PASSWORD = ""         # Password (asked at startup, hidden, if empty)
 
-SOURCE_DB_ID = 1       # Source database ID
-DASHBOARD_ID = 7         # Source dashboard ID to clone
+SOURCE_DB_ID = 2       # Source database ID
+DASHBOARD_ID = 7         # Default answer for the "Dashboards to clone" prompt
 NAME_SUFFIX = " (DB2)"     # Suffix appended to cloned card names
 
 # ============================================================================
 # Script code
 # ============================================================================
+
+def api_post(session, url, payload):
+    """POST and return the JSON body; on an error, raise with Metabase's own message."""
+    resp = session.post(url, json=payload)
+    if resp.status_code >= 400:
+        raise RuntimeError(f"POST {url.split('/api', 1)[-1]} "
+                           f"({payload.get('name', '')!r}) -> HTTP {resp.status_code}: "
+                           f"{resp.text[:500]}")
+    return resp.json()
+
 
 def remap(obj, table_map, field_map, target_db):
     """Recursively remap IDs for MBQL 0.58+."""
@@ -111,10 +126,15 @@ def find_source_cards(dataset_query):
     cards = set()
     if not isinstance(dataset_query, dict):
         return cards
-    for stage in dataset_query.get("stages", []):
+    native = dataset_query.get("native")
+    for stage in dataset_query.get("stages", []) + ([native] if isinstance(native, dict) else []):
         sc = stage.get("source-card")
         if isinstance(sc, int):
             cards.add(sc)
+        # Native SQL {{#12}} references to saved questions/models
+        for tag in (stage.get("template-tags") or {}).values():
+            if isinstance(tag, dict) and isinstance(tag.get("card-id"), int):
+                cards.add(tag["card-id"])
     return cards
 
 
@@ -136,21 +156,59 @@ def clone_model_card(session, base_url, model_id, target_db, table_map, field_ma
         "name": model.get("name", f"model_{model_id}") + name_suffix,
         "display": model.get("display", "table"),
         "database_id": target_db,
-        "dataset_query": remap(model["dataset_query"], table_map, field_map, target_db),
+        "dataset_query": remap_with_models(model["dataset_query"], table_map, field_map,
+                                           target_db, {}, cloned_models),
         "visualization_settings": model.get("visualization_settings", {}),
-        "type": "model",
+        "type": model.get("type") or "model",
     }
 
+    if model.get("parameters"):
+        # The question's own filter settings (multi-select, defaults, value lists)
+        new_model_data["parameters"] = remap_with_models(
+            model["parameters"], table_map, field_map, target_db, {}, cloned_models)
     if model.get("result_metadata"):
-        new_model_data["result_metadata"] = remap(model["result_metadata"], table_map, field_map, target_db)
+        new_model_data["result_metadata"] = remap_with_models(
+            model["result_metadata"], table_map, field_map, target_db, {}, cloned_models)
     if target_collection_id is not None or model.get("collection_id"):
         new_model_data["collection_id"] = target_collection_id or model.get("collection_id")
 
-    new_model = session.post(f"{base_url}/api/card", json=new_model_data).json()
+    new_model = api_post(session, f"{base_url}/api/card", new_model_data)
     new_id = new_model["id"]
     cloned_models[model_id] = new_id
     print(f"      -> [{new_id}]")
     return new_id
+
+
+def _remap_native_card_tags(obj, cloned_models, card_id_map):
+    """
+    Native SQL can reference saved questions/models as {{#12-name}}. Metabase
+    rebuilds template tags from the SQL text on save, so the tag name and the
+    SQL text must point at the cloned card too, not just "card-id".
+    """
+    tags = obj.get("template-tags")
+    if not isinstance(tags, dict):
+        return obj
+    new_tags = {}
+    for name, tag in tags.items():
+        m = re.match(r"#(\d+)(.*)$", name)
+        new_id = None
+        if m and isinstance(tag, dict) and tag.get("type") == "card":
+            old_id = int(m.group(1))
+            new_id = cloned_models.get(old_id, card_id_map.get(old_id))
+        if not new_id:
+            new_tags[name] = tag
+            continue
+        new_name = f"#{new_id}{m.group(2)}"
+        tag = dict(tag, name=new_name, **{"card-id": new_id})
+        if isinstance(tag.get("display-name"), str):
+            tag["display-name"] = tag["display-name"].replace(name, new_name)
+        new_tags[new_name] = tag
+        pattern = r"\{\{\s*" + re.escape(name) + r"\s*\}\}"
+        for key in ("native", "query"):
+            if isinstance(obj.get(key), str):
+                obj[key] = re.sub(pattern, "{{" + new_name + "}}", obj[key])
+    obj["template-tags"] = new_tags
+    return obj
 
 
 def remap_with_models(obj, table_map, field_map, target_db, card_id_map, cloned_models):
@@ -186,7 +244,7 @@ def remap_with_models(obj, table_map, field_map, target_db, card_id_map, cloned_
                 new_obj[k] = target_db
             elif k == "source-table" and isinstance(v, int):
                 new_obj[k] = table_map.get(v, v)
-            elif k == "source-card" and isinstance(v, int):
+            elif k in ("source-card", "card-id") and isinstance(v, int):
                 new_id = cloned_models.get(v, card_id_map.get(v, v))
                 new_obj[k] = new_id
             elif k in ("source-field", "field_id", "field-id") and isinstance(v, int):
@@ -196,8 +254,39 @@ def remap_with_models(obj, table_map, field_map, target_db, card_id_map, cloned_
             else:
                 new_obj[k] = remap_with_models(v, table_map, field_map, target_db,
                                                card_id_map, cloned_models)
-        return new_obj
+        return _remap_native_card_tags(new_obj, cloned_models, card_id_map)
     return obj
+
+
+def has_clone_suffix(card_name, name_suffix):
+    """Only treat a card as already cloned when a non-empty suffix is configured."""
+    if not name_suffix or not name_suffix.strip():
+        return False
+    return name_suffix in (card_name or "")
+
+
+def collection_parent_id(coll):
+    """Parent collection ID. Newer Metabase only returns it as `location` ("/1/5/")."""
+    if coll.get("parent_id") is not None:
+        return coll["parent_id"]
+    parts = [p for p in (coll.get("location") or "/").split("/") if p]
+    return int(parts[-1]) if parts else None
+
+
+def copy_collection_permissions(session, base_url, src_coll_id, new_coll_id):
+    """Give the new collection the same per-group access as the source collection."""
+    graph = session.get(f"{base_url}/api/collection/graph").json()
+    src_key = str(src_coll_id) if src_coll_id else "root"
+    changes = {}
+    for group_id, perms in graph.get("groups", {}).items():
+        src_perm = perms.get(src_key)
+        if src_perm is not None and perms.get(str(new_coll_id)) != src_perm:
+            changes[group_id] = {str(new_coll_id): src_perm}
+    if changes:
+        r = session.put(f"{base_url}/api/collection/graph",
+                        json={"revision": graph["revision"], "groups": changes})
+        r.raise_for_status()
+    return len(changes)
 
 
 def clone_dashboard(session, base_url, dash_id, source_db, target_db,
@@ -217,9 +306,16 @@ def clone_dashboard(session, base_url, dash_id, source_db, target_db,
     # Filter out already-cloned cards (those with the suffix)
     original_dashcards = [
         dc for dc in dash.get('dashcards', [])
-        if name_suffix not in dc.get('card', {}).get('name', '')
+        if not has_clone_suffix((dc.get('card') or {}).get('name'), name_suffix)
     ]
-    print(f"  Original cards: {len(original_dashcards)}")
+    print(f"  Original dashcards: {len(original_dashcards)}")
+
+    # Cards to clone: every dashcard's card plus combined-chart series cards
+    card_ids = []
+    for dc in original_dashcards:
+        for cid in [dc.get("card_id")] + [s["id"] for s in dc.get("series") or []]:
+            if cid and cid not in card_ids:
+                card_ids.append(cid)
 
     # Tab mapping
     tab_id_map = {}
@@ -245,16 +341,13 @@ def clone_dashboard(session, base_url, dash_id, source_db, target_db,
     elif dash.get("collection_id"):
         new_dash_data["collection_id"] = dash["collection_id"]
 
-    new_dash = session.post(f"{base_url}/api/dashboard", json=new_dash_data).json()
+    new_dash = api_post(session, f"{base_url}/api/dashboard", new_dash_data)
     new_dash_id = new_dash["id"]
     print(f"  Created dashboard: [{new_dash_id}] {new_dash_name}")
 
     # 2. Collect all models (source-card) from all cards
     all_models = set()
-    for dc in original_dashcards:
-        old_card_id = dc.get("card_id")
-        if not old_card_id:
-            continue
+    for old_card_id in card_ids:
         card = session.get(f"{base_url}/api/card/{old_card_id}").json()
         model_ids = find_source_cards(card.get("dataset_query", {}))
         all_models.update(model_ids)
@@ -271,9 +364,9 @@ def clone_dashboard(session, base_url, dash_id, source_db, target_db,
         print(f"  Models cloned: {cloned_models}")
 
     # 3. Clone cards
-    for dc in original_dashcards:
-        old_card_id = dc.get("card_id")
-        if not old_card_id:
+    for old_card_id in card_ids:
+        if old_card_id in cloned_models:  # already cloned as a source of another card
+            card_id_map[old_card_id] = cloned_models[old_card_id]
             continue
 
         card = session.get(f"{base_url}/api/card/{old_card_id}").json()
@@ -285,12 +378,18 @@ def clone_dashboard(session, base_url, dash_id, source_db, target_db,
 
         new_card_data = {
             "name": card["name"] + name_suffix,
+            "type": card.get("type") or "question",
+            "description": card.get("description"),
             "display": card.get("display", "table"),
             "database_id": target_db,
             "dataset_query": dataset_query,
             "visualization_settings": card.get("visualization_settings", {}),
         }
 
+        if card.get("parameters"):
+            # The question's own filter settings (multi-select, defaults, value lists)
+            new_card_data["parameters"] = remap_with_models(
+                card["parameters"], table_map, field_map, target_db, card_id_map, cloned_models)
         if card.get("result_metadata"):
             new_card_data["result_metadata"] = remap_with_models(
                 card["result_metadata"], table_map, field_map, target_db,
@@ -299,30 +398,34 @@ def clone_dashboard(session, base_url, dash_id, source_db, target_db,
         if target_collection_id is not None or dash.get("collection_id"):
             new_card_data["collection_id"] = target_collection_id or dash["collection_id"]
 
-        new_card = session.post(f"{base_url}/api/card", json=new_card_data).json()
+        new_card = api_post(session, f"{base_url}/api/card", new_card_data)
         card_id_map[old_card_id] = new_card["id"]
 
     # 4. Build dashcards with correct tab_id
+    #    (text/heading/link boxes have no card_id and are kept as-is)
     new_dashcards = []
 
     for dc in original_dashcards:
         old_card_id = dc.get("card_id")
-        if not old_card_id or old_card_id not in card_id_map:
+        if old_card_id and old_card_id not in card_id_map:
             continue
 
         new_dc = {
-            "card_id": card_id_map[old_card_id],
+            "card_id": card_id_map[old_card_id] if old_card_id else None,
             "row": dc.get("row", 0),
             "col": dc.get("col", 0),
             "size_x": dc.get("size_x", 12),
             "size_y": dc.get("size_y", 6),
             "visualization_settings": dc.get("visualization_settings", {}),
-            "series": [],
+            "series": [{"id": card_id_map.get(s["id"], s["id"])}
+                       for s in dc.get("series") or []],
         }
 
         old_tab_id = dc.get("dashboard_tab_id")
         if old_tab_id is not None and old_tab_id in tab_id_map:
             new_dc["dashboard_tab_id"] = tab_id_map[old_tab_id]
+        if dc.get("inline_parameters"):
+            new_dc["inline_parameters"] = dc["inline_parameters"]
 
         if dc.get("parameter_mappings"):
             new_pm = []
@@ -331,46 +434,34 @@ def clone_dashboard(session, base_url, dash_id, source_db, target_db,
                 if "card_id" in p:
                     p["card_id"] = card_id_map.get(p["card_id"], p["card_id"])
                 if "target" in p:
-                    p["target"] = remap(p["target"], table_map, field_map, target_db)
+                    p["target"] = remap_with_models(p["target"], table_map, field_map,
+                                                    target_db, card_id_map, cloned_models)
                 new_pm.append(p)
             new_dc["parameter_mappings"] = new_pm
 
         new_dashcards.append(new_dc)
 
-    # 5. Add tabs + cards in one request
+    # 5. Add dashcards, tabs, filters and dashboard settings in one request
     for idx, dc in enumerate(new_dashcards):
-        if "id" not in dc:
-            dc["id"] = -(idx + 1)
+        dc["id"] = -(idx + 1)
 
     payload = {
-        "cards": new_dashcards,
+        "dashcards": new_dashcards,
         "tabs": new_tabs,
+        "parameters": remap_with_models(dash.get("parameters", []), table_map, field_map,
+                                        target_db, card_id_map, cloned_models),
     }
+    for key in ("width", "auto_apply_filters"):
+        if dash.get(key) is not None:
+            payload[key] = dash[key]
 
-    resp = session.put(
-        f"{base_url}/api/dashboard/{new_dash_id}/cards",
-        json=payload
-    )
+    resp = session.put(f"{base_url}/api/dashboard/{new_dash_id}", json=payload)
 
     if resp.status_code == 200:
         result = resp.json()
-        added_cards = len(result.get('cards', []))
-        added_tabs = len(result.get('tabs', []))
-        print(f"  Cards added: {added_cards}")
-        print(f"  Tabs created: {added_tabs}")
-
-        # Dashboard parameters (filters)
-        dash_parameters = dash.get("parameters", [])
-        if dash_parameters:
-            new_parameters = remap(dash_parameters, table_map, field_map, target_db)
-            resp_p = session.put(
-                f"{base_url}/api/dashboard/{new_dash_id}",
-                json={"parameters": new_parameters}
-            )
-            if resp_p.status_code == 200:
-                print(f"  Parameters set: {len(new_parameters)}")
-            else:
-                print(f"  [WARN] Parameter error: {resp_p.status_code}")
+        print(f"  Dashcards added: {len(result.get('dashcards', []))}")
+        print(f"  Tabs created: {len(result.get('tabs', []))}")
+        print(f"  Filters set: {len(result.get('parameters', []))}")
 
         print(f"\n  Link: {base_url}/dashboard/{new_dash_id}")
         return new_dash_id
@@ -380,52 +471,103 @@ def clone_dashboard(session, base_url, dash_id, source_db, target_db,
         return None
 
 
+def create_clone_collection(session, base_url, name, parent_id, perm_source_coll_id):
+    """Create a collection and give it the permissions of `perm_source_coll_id`."""
+    coll_data = {"name": name}
+    if parent_id is not None:
+        coll_data["parent_id"] = parent_id
+    new_collection = api_post(session, f"{base_url}/api/collection", coll_data)
+    coll_id = new_collection["id"]
+    print(f"  Collection created: [{coll_id}] {name} "
+          f"(parent: {parent_id if parent_id is not None else 'root'})")
+    try:
+        n = copy_collection_permissions(session, base_url, perm_source_coll_id, coll_id)
+        print(f"  Collection permissions copied from source ({n} group(s) updated)")
+    except Exception as e:
+        print(f"  [WARN] Could not copy collection permissions: {e}")
+    return coll_id
+
+
+def dashboard_database_ids(dash):
+    """Database IDs queried by the cards on a dashboard."""
+    ids = set()
+    for dc in dash.get("dashcards", []):
+        card = dc.get("card") or {}
+        db = card.get("database_id") or (card.get("dataset_query") or {}).get("database")
+        if isinstance(db, int):
+            ids.add(db)
+    return ids
+
+
+def select_dashboards(session, base_url):
+    """Ask which dashboards to clone: one ID, a comma-separated list, or 'all'."""
+    while True:
+        answer = input(f"\nDashboards to clone - ID, comma-separated IDs, or 'all' "
+                       f"[{DASHBOARD_ID}]: ").strip() or str(DASHBOARD_ID)
+        if answer.lower() == "all":
+            print(f"  Finding dashboards that query database {SOURCE_DB_ID}...")
+            dashboards = []
+            for d in session.get(f"{base_url}/api/dashboard", params={"f": "all"}).json():
+                if d.get("archived"):
+                    continue
+                full = session.get(f"{base_url}/api/dashboard/{d['id']}").json()
+                if SOURCE_DB_ID in dashboard_database_ids(full):
+                    dashboards.append(full)
+        else:
+            try:
+                ids = [int(x) for x in answer.replace(" ", "").split(",") if x]
+            except ValueError:
+                print("  Please enter numbers separated by commas, or 'all'")
+                continue
+            dashboards = []
+            for i in ids:
+                resp = session.get(f"{base_url}/api/dashboard/{i}")
+                if resp.status_code != 200:
+                    print(f"  [WARN] Dashboard {i} not found ({resp.status_code}), skipped")
+                    continue
+                dashboards.append(resp.json())
+
+        if not dashboards:
+            print("  No dashboards selected.")
+            continue
+        print(f"  Selected {len(dashboards)} dashboard(s):")
+        for d in dashboards:
+            print(f"    [{d['id']}] {d['name']}")
+        if len(dashboards) == 1 or input("  Clone all of these? (y/n): ").strip().lower() == "y":
+            return dashboards
+
+
 def main():
     print("=" * 60)
     print("  Metabase Dashboard Cloner")
     print("=" * 60)
 
+    base_url = METABASE_URL.rstrip('/')
+    username = MB_USERNAME or input(f"Metabase email for {base_url}: ").strip()
+    password = MB_PASSWORD or getpass.getpass("Metabase password (hidden): ")
+
     # Authenticate
     session = requests.Session()
-    resp = session.post(
-        f"{METABASE_URL.rstrip('/')}/api/session",
-        json={"username": MB_USERNAME, "password": MB_PASSWORD},
-    )
+    resp = session.post(f"{base_url}/api/session",
+                        json={"username": username, "password": password})
     if resp.status_code != 200:
-        print(f"[FAIL] Authentication error: {resp.status_code}")
+        print(f"[FAIL] Authentication error: {resp.status_code} {resp.text[:200]}")
         sys.exit(1)
     session.headers.update({"X-Metabase-Session": resp.json()["id"]})
     print("[OK] Authenticated")
-
-    base_url = METABASE_URL.rstrip('/')
 
     # Load source database metadata once
     src_meta = session.get(f"{base_url}/api/database/{SOURCE_DB_ID}/metadata?include_hidden=true").json()
     src_tables_count = len(src_meta.get("tables", []))
     print(f"[OK] Source DB {SOURCE_DB_ID}: {src_tables_count} tables")
 
-    # Get source dashboard info
-    src_dash = session.get(f"{base_url}/api/dashboard/{DASHBOARD_ID}").json()
-    src_collection_id = src_dash.get("collection_id")
-    src_collection_name = "Root"
-    src_parent_id = None
-
-    if src_collection_id:
-        try:
-            src_coll = session.get(f"{base_url}/api/collection/{src_collection_id}").json()
-            src_collection_name = src_coll.get("name", str(src_collection_id))
-            src_parent_id = src_coll.get("parent_id")
-        except Exception:
-            pass
-
-    print(f"[OK] Source dashboard: [{DASHBOARD_ID}] {src_dash.get('name')}")
-    print(f"  Collection: {src_collection_name} (id={src_collection_id})")
-
+    dashboards = select_dashboards(session, base_url)
     clone_count = 0
+    failed = []
 
     while True:
         print(f"\n{'─' * 60}")
-        print(f"  Clone #{clone_count + 1}")
+        print(f"  Clone run #{clone_count + 1}")
         print(f"{'─' * 60}")
 
         # Prompt for target database ID
@@ -441,37 +583,13 @@ def main():
                 print("  Please enter a valid number")
 
         # Check if database exists
-        try:
-            db_info = session.get(f"{base_url}/api/database/{target_db}").json()
-            print(f"  Found database: {db_info.get('name')}")
-        except Exception:
+        db_resp = session.get(f"{base_url}/api/database/{target_db}")
+        if db_resp.status_code == 200:
+            print(f"  Found database: {db_resp.json().get('name')}")
+        else:
             print(f"  [WARN] Database {target_db} not found, continuing anyway")
 
-        # Prompt for new dashboard name
-        new_dash_name = input("New dashboard name: ").strip()
-        if not new_dash_name:
-            new_dash_name = f"Clone {DASHBOARD_ID} -> DB {target_db}"
-            print(f"  Auto-generated name: {new_dash_name}")
-
-        # Create collection
-        print(f"\n  Creating collection: {new_dash_name}")
-        try:
-            coll_data = {"name": new_dash_name}
-            if src_parent_id is not None:
-                coll_data["parent_id"] = src_parent_id
-                print(f"  Parent: source collection (id={src_parent_id})")
-            else:
-                print(f"  Parent: root")
-
-            new_collection = session.post(f"{base_url}/api/collection", json=coll_data).json()
-            target_collection_id = new_collection.get("id")
-            print(f"  Collection created: [{target_collection_id}]")
-        except Exception as e:
-            print(f"  [WARN] Collection error: {e}")
-            print(f"  Using source collection")
-            target_collection_id = src_collection_id
-
-        # Build mapping
+        # Build mapping (once per target database)
         print(f"\n  Mapping DB {SOURCE_DB_ID} -> DB {target_db}...")
         try:
             table_map, field_map, missing_tables = build_metadata_mapping(
@@ -495,23 +613,60 @@ def main():
                 break
             continue
 
-        # Clone
-        print(f"\n  Cloning dashboard...")
-        new_dash_id = clone_dashboard(
-            session=session,
-            base_url=base_url,
-            dash_id=DASHBOARD_ID,
-            source_db=SOURCE_DB_ID,
-            target_db=target_db,
-            table_map=table_map,
-            field_map=field_map,
-            new_dash_name=new_dash_name,
-            target_collection_id=target_collection_id,
-            name_suffix=NAME_SUFFIX,
-        )
+        # Names and collections
+        if len(dashboards) == 1:
+            src_dash = dashboards[0]
+            new_dash_name = input("New dashboard name: ").strip()
+            if not new_dash_name:
+                new_dash_name = f"{src_dash['name']} -> DB {target_db}"
+                print(f"  Auto-generated name: {new_dash_name}")
+            jobs = [(src_dash, new_dash_name)]
+            batch_coll_id = None
+        else:
+            batch_name = input(f"Collection name for this batch "
+                               f"[Cloned dashboards -> DB {target_db}]: ").strip() \
+                or f"Cloned dashboards -> DB {target_db}"
+            name_suffix = input(f"Suffix added to each dashboard name "
+                                f"[ -> DB {target_db}]: ") or f" -> DB {target_db}"
+            print(f"\n  Creating batch collection: {batch_name}")
+            batch_coll_id = create_clone_collection(session, base_url, batch_name, None, None)
+            jobs = [(d, d["name"] + name_suffix) for d in dashboards]
 
-        if new_dash_id:
-            clone_count += 1
+        for idx, (src_dash, new_dash_name) in enumerate(jobs, 1):
+            print(f"\n  [{idx}/{len(jobs)}] {src_dash['name']} -> {new_dash_name}")
+            try:
+                src_collection_id = src_dash.get("collection_id")
+                if batch_coll_id is not None:
+                    parent_id = batch_coll_id
+                else:
+                    parent_id = None
+                    if src_collection_id:
+                        src_coll = session.get(
+                            f"{base_url}/api/collection/{src_collection_id}").json()
+                        parent_id = collection_parent_id(src_coll)
+                target_collection_id = create_clone_collection(
+                    session, base_url, new_dash_name, parent_id, src_collection_id)
+
+                new_dash_id = clone_dashboard(
+                    session=session,
+                    base_url=base_url,
+                    dash_id=src_dash["id"],
+                    source_db=SOURCE_DB_ID,
+                    target_db=target_db,
+                    table_map=table_map,
+                    field_map=field_map,
+                    new_dash_name=new_dash_name,
+                    target_collection_id=target_collection_id,
+                    name_suffix=NAME_SUFFIX,
+                )
+            except Exception as e:
+                print(f"  [FAIL] {src_dash['name']}: {e}")
+                new_dash_id = None
+
+            if new_dash_id:
+                clone_count += 1
+            else:
+                failed.append(f"[{src_dash['id']}] {src_dash['name']} -> DB {target_db}")
 
         # Prompt for another clone
         print(f"\n{'─' * 60}")
@@ -521,6 +676,10 @@ def main():
 
     print(f"\n{'=' * 60}")
     print(f"  Done! Dashboards cloned: {clone_count}")
+    if failed:
+        print(f"  Failed: {len(failed)}")
+        for f in failed:
+            print(f"    {f}")
     print(f"{'=' * 60}")
 
 
